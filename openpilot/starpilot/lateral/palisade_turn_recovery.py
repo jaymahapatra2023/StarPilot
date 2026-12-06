@@ -7,6 +7,7 @@ from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.starpilot.lateral.model_turn_assist import CURVATURE_HOLD_CONFIRM_MIN, get_plan_spatial_curvature
 
 MAX_SAMPLE_GAP_NS = 100_000_000
+BRAKE_RELEASE_CONTEXT_NS = 250_000_000
 RECOVERY_PATH_CONFIRM_NS = 150_000_000
 RECOVERY_WINDOW_NS = 1_000_000_000
 
@@ -23,6 +24,7 @@ class TurnFaultRecovery:
   fault_seen: bool = False
   rolling_since: int | None = None
   aligned_since: int | None = None
+  last_braked_stop_ns: int | None = None
 
   def sample(self, now, direction, *, temporary_fault, permanent_fault, stopped, braking, rolling,
              baseline, path_curvature, path_fresh, steering_angle, driver_steering, blocked):
@@ -30,15 +32,22 @@ class TurnFaultRecovery:
         self.last_ns is not None and not 0 < now - self.last_ns <= MAX_SAMPLE_GAP_NS):
       self.fault_seen = False
       self.rolling_since = self.aligned_since = None
+      self.last_braked_stop_ns = None
     self.direction, self.last_ns = direction, now
     if not direction or blocked or permanent_fault or driver_steering:
       self.fault_seen = False
       self.rolling_since = self.aligned_since = None
+      self.last_braked_stop_ns = None
       return 'inactive'
+    at_turn_stop = stopped and math.isfinite(steering_angle) and steering_angle * direction < -10.0
+    if not at_turn_stop:
+      self.last_braked_stop_ns = None
+    elif braking:
+      self.last_braked_stop_ns = now
     if temporary_fault:
       self.rolling_since = self.aligned_since = None
-      at_turn_stop = stopped and math.isfinite(steering_angle) and steering_angle * direction < -10.0
-      self.fault_seen = bool(at_turn_stop and (braking or self.fault_seen))
+      recent_braked_stop = self.last_braked_stop_ns is not None and now - self.last_braked_stop_ns <= BRAKE_RELEASE_CONTEXT_NS
+      self.fault_seen = bool(at_turn_stop and (recent_braked_stop or self.fault_seen))
       return 'fault_at_signaled_stop' if self.fault_seen else 'inactive'
     if not self.fault_seen:
       return 'inactive'
