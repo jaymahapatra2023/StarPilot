@@ -32,6 +32,7 @@ from opendbc.car.hyundai.classic_scc_aol import qualified as qualified_classic_s
 from opendbc.car.hyundai.classic_long_aol import AOL_EXPERIENCE, qualified as qualified_classic_long_aol
 from opendbc.car.hyundai.canfd_stock_aol import qualified as qualified_canfd_stock_aol, qualified_long as qualified_canfd_long_aol
 from opendbc.car.hyundai.canfd_stock_aol import KONA_IDLE_AOL_WORD
+from opendbc.car.hyundai.blended_stock_aol import qualified as qualified_blended_stock_aol
 from opendbc.car.hyundai.g90_longitudinal import G90LongitudinalPolicy
 from opendbc.car.hyundai.gv70_longitudinal import is_gv70, scc_request, suppress_stock_cancel
 from opendbc.car.hyundai.g90_lead import G90LeadState, eligible as g90_lead_eligible
@@ -332,6 +333,9 @@ class CarController(CarControllerBase):
                       hud_control, actuators, CS, CC, *, lead_data=None):
     _projection = self.learning_projection_observer
     can_sends = []
+    # Keep factory HDA II steering available when the marked stock profile is idle.
+    # Neutral torque and lane-suppression frames otherwise retain ownership while AOL is inactive.
+    stock_hda2_lateral_yield = qualified_blended_stock_aol(self.CP, marked_only=True) and not CC.latActive
 
     # HUD messages
     hud_enabled = CC.enabled or (self.CP.carFingerprint == CAR.KIA_STINGER_2022 and CC.latActive)
@@ -348,16 +352,18 @@ class CarController(CarControllerBase):
       disengaging = self.blended_disengage_frame is not None and self.frame - self.blended_disengage_frame < 100
       icon = 2 if CC.enabled or CC.latActive else 3 if disengaging else 1
       if self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG:
-        can_sends.append(hyundaican.create_blended_steering(self.packer, self.CAN, apply_torque, apply_steer_req, icon))
-        if _projection is not None:
-          _projection.emit('hyundai.BLENDED_TORQUE', apply_torque, apply_steer_req, can_sends[-1])
+        if not stock_hda2_lateral_yield:
+          can_sends.append(hyundaican.create_blended_steering(self.packer, self.CAN, apply_torque, apply_steer_req, icon))
+          if _projection is not None:
+            _projection.emit('hyundai.BLENDED_TORQUE', apply_torque, apply_steer_req, can_sends[-1])
         if self.blended_longitudinal is not None and self.blended_longitudinal.owner.active():
           can_sends.extend(hyundaican.create_lkas11_can_canfd_blended(
             self.packer, self.frame, self.CP, apply_torque, apply_steer_req, torque_fault, CS.lkas11,
             sys_warning, sys_state, CC.enabled, hud_control.leftLaneVisible, hud_control.rightLaneVisible,
             left_lane_warning, right_lane_warning, {}, include_alerts=False, counter_mod=0xF,
             fcw_opt_usm=2 if apply_steer_req or icon == 3 else 1))
-        if CS.out.canValid and not CS.out.canTimeout and CS.blended_camera_current:
+        if (not stock_hda2_lateral_yield and CS.out.canValid and not CS.out.canTimeout and
+            CS.blended_camera_current):
           camera_counter = CS.lfa_block_msg["COUNTER"]
           if (self.frame - self.blended_camera_sent_frame >= 5 and camera_counter != self.blended_camera_sent_counter and
               (not CC.latActive or CS.blended_camera_updated)):
@@ -425,8 +431,9 @@ class CarController(CarControllerBase):
                                                       legacy_scc14=self.legacy_fca11))
 
     # 20 Hz LFA MFA message
-    if self.frame % 5 == 0 and (self.CP.flags & HyundaiFlags.SEND_LFA.value or
-                               self.blended_longitudinal is not None and self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG):
+    if (not stock_hda2_lateral_yield and self.frame % 5 == 0 and
+        (self.CP.flags & HyundaiFlags.SEND_LFA.value or
+         self.blended_longitudinal is not None and self.CP.flags & HyundaiFlags.CANFD_LKA_STEER_MSG)):
       if self._ray_lfa_8byte:
         can_sends.append(hyundaican.create_ray_lfahda_mfc(self._ray_lfa_packer, CC.latActive, self._ray_lfa_icon))
       elif is_blended(self.CP):

@@ -115,9 +115,11 @@ def test_independent_stream_physical_latch_native_tx_and_handover(hda2):
   assert safety.set_safety_hooks(cp.safetyConfigs[0].safetyModel.raw, cp.safetyConfigs[0].safetyParam) == 0
   safety.init_tests()
   rows = []
+  factory_lane_returned = False
   for tick in range(100):
     now = stream.now + tick * 10_000_000
-    frames = stream.frames(tick, lda=20 <= tick < 30, omit='SCC12' if tick >= 65 else None)
+    lkas_pressed = 20 <= tick < 30 or (hda2 and 40 <= tick < 50)
+    frames = stream.frames(tick, lda=lkas_pressed, omit='SCC12' if tick >= 65 else None)
     safety.set_timer((now // 1000) & 0xFFFFFFFF)
     for address, data, bus in frames:
       assert safety.safety_rx_hook(libsafety_py.make_CANPacket(address, bus, data))
@@ -131,14 +133,21 @@ def test_independent_stream_physical_latch_native_tx_and_handover(hda2):
     command = structs.CarControl(enabled=False, latActive=bool(permission & 1), longActive=False)
     command.actuators.torque = 0.005 if command.latActive else 0.0
     _, tx = ci.apply(command.as_reader(), now)
+    if hda2 and permission == 0:
+      assert not any(address in (0x50, 0x2A4) for address, _, _ in tx)
     for address, data, bus in tx:
       assert safety.safety_tx_hook(libsafety_py.make_CANPacket(address, bus, data))
     assert not any(address in (0x420, 0x421) for address, _, _ in tx)
-    rows.append((cs.canValid, permission, safety.safety_fwd_hook(2, 0x50 if hda2 else 0x340)))
+    forwarded = safety.safety_fwd_hook(2, 0x50 if hda2 else 0x340)
+    if hda2 and tick >= 40 and permission == 0 and forwarded == 0:
+      factory_lane_returned = True
+    rows.append((cs.canValid, permission, forwarded))
   assert all(valid for valid, _, _ in rows[12:65])
   assert all(permission == 0 for _, permission, _ in rows[:20])
   assert any(permission == 1 and fwd == -1 for _, permission, fwd in rows[24:60])
   assert all(permission == 0 and fwd == 0 for _, permission, fwd in rows[88:])
+  if hda2:
+    assert factory_lane_returned
 
 
 @pytest.mark.parametrize('hda2', [False, True])
@@ -254,6 +263,39 @@ def test_ae0_physical_tracker_is_inactive_until_final_ae32(hda2):
   assert sources.active
 
 
+def test_hda2_inactive_controller_preserves_factory_lane_following():
+  cp = params(hda2=True)
+  cp.alternativeExperience = 32
+  ci = CarInterface(cp)
+  assert qualified(ci.CP, marked_only=True)
+  stream = MixedReceiveStream(ci)
+  safety = libsafety_py.libsafety
+  safety.set_alternative_experience(32)
+  assert safety.set_safety_hooks(cp.safetyConfigs[0].safetyModel.raw, cp.safetyConfigs[0].safetyParam) == 0
+  safety.init_tests()
+  for tick in range(40):
+    now = stream.now + tick * 10_000_000
+    frames = stream.frames(tick)
+    safety.set_timer((now // 1000) & 0xFFFFFFFF)
+    for address, data, bus in frames:
+      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(address, bus, data))
+    safety.set_aol_test_heartbeat(True)
+    safety.safety_tick()
+    with patch('time.clock_gettime_ns', return_value=now):
+      state = ci.update([(now, frames)])
+
+  assert state.canValid
+  safety.aol_set_host_request(0)
+  assert safety.aol_get_permission_mask() == 0
+  _, packets = ci.apply(structs.CarControl().as_reader(), now)
+  assert not any(address in (0x50, 0x2A4) for address, _, _ in packets)
+  for address, data, bus in packets:
+    assert safety.safety_tx_hook(libsafety_py.make_CANPacket(address, bus, data))
+  steering_forwarded = safety.safety_fwd_hook(2, 0x50) == 0
+  camera_forwarded = safety.safety_fwd_hook(2, 0x2A4) == 0
+  assert steering_forwarded and camera_forwarded, 'Inactive output blocked factory lane following'
+
+
 @pytest.mark.parametrize('hda2', (False, True))
 @pytest.mark.parametrize('corruption', ('crc', 'replay', 'wrong_bus', 'inactive'))
 def test_real_controller_forwarding_requires_valid_replacement(hda2, corruption):
@@ -282,6 +324,11 @@ def test_real_controller_forwarding_requires_valid_replacement(hda2, corruption)
   command.actuators.torque = 0.005 if command.latActive else 0.0
   _, packets = ci.apply(command.as_reader(), now)
   address = 0x50 if hda2 else 0x340
+  if corruption == 'inactive' and hda2:
+    assert not any(addr in (0x50, 0x2A4) for addr, _, _ in packets)
+    assert safety.safety_fwd_hook(2, 0x50) == 0
+    assert safety.safety_fwd_hook(2, 0x2A4) == 0
+    return
   steering = next(frame for frame in packets if frame[0] == address)
   addr, data, bus = steering
   if corruption == 'replay':
@@ -336,6 +383,11 @@ def test_real_controller_crc_fault_revokes_token_then_fresh_gesture_recovers(hda
     command = structs.CarControl(latActive=request, longActive=False)
     command.actuators.torque = 0.005 if request else 0.0
     _, emitted = ci.apply(command.as_reader(), now)
+    if hda2 and not request:
+      assert not any(addr in (0x50, 0x2A4) for addr, _, _ in emitted)
+      assert safety.safety_fwd_hook(2, 0x50) == 0
+      assert safety.safety_fwd_hook(2, 0x2A4) == 0
+      continue
     steering = next(frame for frame in emitted if frame[0] == address)
     addr, data, bus = steering
     if tick == 60:
@@ -532,7 +584,7 @@ def test_mixed_canfd_checksum_registration_is_address_scoped():
     assert frame[1][2] == (counter + 1) & 255
 
 
-def test_hda2_pt_recovery_before_next_camera_preserves_copy_without_authority():
+def test_hda2_pt_recovery_yields_factory_camera_without_lateral_authority():
   cp = params(True)
   cp.alternativeExperience = 32
   ci = CarInterface(cp)
@@ -541,7 +593,7 @@ def test_hda2_pt_recovery_before_next_camera_preserves_copy_without_authority():
   safety.set_alternative_experience(32)
   assert safety.set_safety_hooks(cp.safetyConfigs[0].safetyModel.raw, 0x2010) == 0
   safety.init_tests()
-  saw_withdrawal = saw_recovery_copy = False
+  saw_withdrawal = saw_recovery_yield = False
   for tick in range(105):
     now = stream.now + tick * 10_000_000
     frames = stream.frames(tick, omit='SCC12' if 60 <= tick < 90 else None)
@@ -558,13 +610,16 @@ def test_hda2_pt_recovery_before_next_camera_preserves_copy_without_authority():
       state = ci.update([(now, frames)])
     _, outgoing = ci.apply(structs.CarControl().as_reader(), now)
     copies = [frame for frame in outgoing if frame[0] == 0x2A4]
+    assert not any(frame[0] == 0x50 for frame in outgoing)
+    assert not copies
+    assert safety.safety_fwd_hook(2, 0x2A4) == 0
     if tick == 85:
       assert not state.canValid and not copies
       saw_withdrawal = True
     if tick == 90:
-      assert state.canValid and copies
+      assert state.canValid and not copies
       assert not any(frame[0] == 0x2A4 for frame in frames)
-      saw_recovery_copy = True
+      saw_recovery_yield = True
     for address, data, bus in outgoing:
       assert safety.safety_tx_hook(libsafety_py.make_CANPacket(address, bus, data)), (tick, hex(address), data.hex())
-  assert saw_withdrawal and saw_recovery_copy
+  assert saw_withdrawal and saw_recovery_yield
