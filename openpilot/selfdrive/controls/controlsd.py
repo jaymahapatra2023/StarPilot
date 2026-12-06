@@ -40,6 +40,7 @@ from openpilot.starpilot.lateral.model_turn_assist import (
   update_twitch_guard,
 )
 from openpilot.starpilot.lateral.turn_unlock import TurnUnlock
+from openpilot.starpilot.lateral import palisade_turn_recovery
 from openpilot.starpilot.lateral.turn_initiation_preferences import TurnInitiationPreference
 from openpilot.starpilot.aol.runtime import (
   current_axis,
@@ -163,6 +164,10 @@ class Controls:
     self.desired_curvature = 0.0
     self.model_turn_assist = ModelTurnAssist()
     self.turn_unlock = TurnUnlock()
+    self.palisade_turn_observer = (
+      palisade_turn_recovery.TurnRecoveryObserver(cloudlog.event)
+      if os.getenv('PALISADE_TURN_RECOVERY_OBSERVE') == '1' and palisade_turn_recovery.supported(self.CP) else None
+    )
     self.turn_initiation_preferences = TurnInitiationPreference(self.params)
     self.subaru_twitch_guard_armed = False
     self.aol_enabled_setting = True
@@ -620,6 +625,14 @@ class Controls:
       stopping=model_v2.action.shouldStop or long_plan.shouldStop, driver_braking=CS.brakePressed,
       blindspot=CS.leftBlindspot if direction < 0 else CS.rightBlindspot)
     rolling = math.isfinite(CS.vEgo) and CS.vEgo > max(0.1 * CV.MPH_TO_MS, self.CP.minSteerSpeed)
+    if (turn_observer := getattr(self, 'palisade_turn_observer', None)) is not None:
+      turn_observer.observe(
+        int(self.sm.logMonoTime['carState']), CS, model_v2, baseline=new_desired_curvature,
+        car_state_valid=CS.canValid and not CS.canTimeout and self.sm.all_checks(['carState']) and
+        CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low),
+        path_valid=self.sm.all_checks(['modelV2', 'longitudinalPlan']) and not (model_v2.action.shouldStop or long_plan.shouldStop),
+        rolling=rolling, lane_change=model_v2.meta.laneChangeState != LaneChangeState.off, lateral_active=CC.latActive,
+      )
     assist_ready = (
       assist
       and self.sm.all_checks(['modelV2'])
