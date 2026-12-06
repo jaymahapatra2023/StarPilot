@@ -164,9 +164,12 @@ class Controls:
     self.desired_curvature = 0.0
     self.model_turn_assist = ModelTurnAssist()
     self.turn_unlock = TurnUnlock()
-    self.palisade_turn_observer = (
-      palisade_turn_recovery.TurnRecoveryObserver(cloudlog.event)
-      if os.getenv('PALISADE_TURN_RECOVERY_OBSERVE') == '1' and palisade_turn_recovery.supported(self.CP) else None
+    palisade_recovery_handoff = os.getenv('PALISADE_TURN_RECOVERY_HANDOFF') == '1'
+    palisade_recovery_observe = os.getenv('PALISADE_TURN_RECOVERY_OBSERVE') == '1'
+    palisade_recovery_supported = (palisade_recovery_observe or palisade_recovery_handoff) and palisade_turn_recovery.supported(self.CP)
+    self.palisade_turn_observer = palisade_turn_recovery.TurnRecoveryObserver(cloudlog.event) if palisade_recovery_supported else None
+    self.palisade_recovery_handoff = (
+      palisade_turn_recovery.RecoverySteeringHandoff() if palisade_recovery_supported and palisade_recovery_handoff else None
     )
     self.turn_initiation_preferences = TurnInitiationPreference(self.params)
     self.subaru_twitch_guard_armed = False
@@ -558,6 +561,25 @@ class Controls:
     if legacy_2025 and ((self.aol_enabled_setting and self.lateral_off) or (not self.aol_enabled_setting and not CC.enabled)):
       CC.latActive = False
 
+    rolling = math.isfinite(CS.vEgo) and CS.vEgo > max(0.1 * CV.MPH_TO_MS, self.CP.minSteerSpeed)
+    if (turn_observer := getattr(self, 'palisade_turn_observer', None)) is not None:
+      baseline = (self.sm['lateralManeuverPlan'].desiredCurvature if self.sm.valid['lateralManeuverPlan']
+                  else model_v2.action.desiredCurvature)
+      status = turn_observer.observe(
+        int(self.sm.logMonoTime['carState']), CS, model_v2, baseline=baseline if CC.latActive else self.curvature,
+        car_state_valid=CS.canValid and not CS.canTimeout and self.sm.all_checks(['carState']) and
+        CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low),
+        path_valid=self.sm.all_checks(['modelV2', 'longitudinalPlan']) and not (model_v2.action.shouldStop or long_plan.shouldStop),
+        rolling=rolling, lane_change=model_v2.meta.laneChangeState != LaneChangeState.off, lateral_active=CC.latActive,
+      )
+      if (turn_handoff := getattr(self, 'palisade_recovery_handoff', None)) is not None:
+        was_deferred = turn_handoff.deferred
+        direction = int(CS.rightBlinker) - int(CS.leftBlinker)
+        allows_steering = turn_handoff.allows_steering(direction, status, driver_steering=CS.steeringPressed)
+        if was_deferred != turn_handoff.deferred:
+          cloudlog.event('palisade_turn_recovery_handoff', deferred=turn_handoff.deferred, status=status, direction=direction)
+        CC.latActive = bool(CC.latActive and allows_steering)
+
     actuators = CC.actuators
     actuators.longControlState = self.LoC.long_control_state
 
@@ -624,15 +646,6 @@ class Controls:
       lateral_ready=CC.latActive and not CS.steeringPressed and self.sm.all_checks(['modelV2', 'longitudinalPlan']),
       stopping=model_v2.action.shouldStop or long_plan.shouldStop, driver_braking=CS.brakePressed,
       blindspot=CS.leftBlindspot if direction < 0 else CS.rightBlindspot)
-    rolling = math.isfinite(CS.vEgo) and CS.vEgo > max(0.1 * CV.MPH_TO_MS, self.CP.minSteerSpeed)
-    if (turn_observer := getattr(self, 'palisade_turn_observer', None)) is not None:
-      turn_observer.observe(
-        int(self.sm.logMonoTime['carState']), CS, model_v2, baseline=new_desired_curvature,
-        car_state_valid=CS.canValid and not CS.canTimeout and self.sm.all_checks(['carState']) and
-        CS.gearShifter in (car.CarState.GearShifter.drive, car.CarState.GearShifter.low),
-        path_valid=self.sm.all_checks(['modelV2', 'longitudinalPlan']) and not (model_v2.action.shouldStop or long_plan.shouldStop),
-        rolling=rolling, lane_change=model_v2.meta.laneChangeState != LaneChangeState.off, lateral_active=CC.latActive,
-      )
     assist_ready = (
       assist
       and self.sm.all_checks(['modelV2'])

@@ -1,4 +1,4 @@
-"""Observation-only diagnostics for the Palisade HDA II steering recovery."""
+"""Palisade HDA II steering recovery observations and optional handoff."""
 import math
 from dataclasses import dataclass
 
@@ -99,3 +99,25 @@ class TurnRecoveryObserver:
       self.emit('palisade_turn_recovery_observation', status=status, direction=direction,
                 car_state_mono_time=now, lateral_active=bool(lateral_active))
     return status
+
+
+@dataclass
+class RecoverySteeringHandoff:
+  """Withdraw StarPilot steering without arming either steering system."""
+  direction: int = 0
+  deferred: bool = False
+  driver_owns_turn: bool = False
+
+  def allows_steering(self, direction, status, *, driver_steering):
+    if direction != self.direction:
+      self.direction = direction
+      self.deferred = self.driver_owns_turn = False
+    if direction == 0:
+      return True
+    if status in ('defer_resume', 'needs_driver'):
+      self.deferred = True
+    if self.deferred and (driver_steering or status == 'needs_driver'):
+      self.driver_owns_turn = True
+    if status == 'aligned_resume' and not self.driver_owns_turn:
+      self.deferred = False
+    return not self.deferred
