@@ -50,7 +50,8 @@ class MixedReceiveStream:
     self.count = {}
     self.now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
-  def frames(self, tick, *, lda=False, main=False, cruise=0, cruise_button=0, stock_main=True, scc_raw=-10.23, omit=None, wrong_bus=None):
+  def frames(self, tick, *, lda=False, main=False, cruise=0, cruise_button=0, stock_main=True, scc_raw=-10.23, omit=None, wrong_bus=None,
+             left_lamp=False):
     inventory = [(name, self.pt, period) for name, period in self.PT]
     inventory += [('CAM_0x2a4', 2, 5)] if self.pt == 1 else [('LKAS11', 2, 1), ('ALERTS_364', 2, 10)]
     result = []
@@ -75,7 +76,7 @@ class MixedReceiveStream:
       elif name == 'SCC12':
         values.update(ACCMode=cruise, MainMode_ACC=int(stock_main), COUNTER=count % 16)
       elif name == 'CGW1':
-        values['CF_Gway_DrvSeatBeltSw'] = 1
+        values.update(CF_Gway_DrvSeatBeltSw=1, CF_Gway_TurnSigLh=int(left_lamp))
       elif name == 'LVR12':
         values['CF_Lvr_Gear'] = 5
       elif name == 'BCM_PO_11':
@@ -623,3 +624,110 @@ def test_hda2_pt_recovery_yields_factory_camera_without_lateral_authority():
     for address, data, bus in outgoing:
       assert safety.safety_tx_hook(libsafety_py.make_CANPacket(address, bus, data)), (tick, hex(address), data.hex())
   assert saw_withdrawal and saw_recovery_yield
+
+
+def test_hda2_active_steering_yields_factory_forwarding_on_withdrawal():
+  cp = params(True)
+  cp.alternativeExperience = 32
+  ci = CarInterface(cp)
+  stream = MixedReceiveStream(ci)
+  safety = libsafety_py.libsafety
+  safety.set_alternative_experience(32)
+  assert safety.set_safety_hooks(cp.safetyConfigs[0].safetyModel.raw, 0x2010) == 0
+  safety.init_tests()
+
+  for tick in range(72):
+    now = stream.now + tick * 10_000_000
+    frames = stream.frames(tick, lda=20 <= tick < 30)
+    safety.set_timer((now // 1000) & 0xFFFFFFFF)
+    for address, data, bus in frames:
+      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(address, bus, data))
+    safety.set_aol_test_heartbeat(True)
+    safety.safety_tick()
+    with patch('time.clock_gettime_ns', return_value=now):
+      state = ci.update([(now, frames)])
+    if tick < 39:
+      continue
+    active = tick == 39
+    safety.aol_set_host_request(int(active))
+    assert safety.aol_get_permission_mask() == int(active)
+    command = structs.CarControl(latActive=active)
+    command.actuators.torque = 0.005 if active else 0.0
+    _, frames = ci.apply(command.as_reader(), now)
+    steering_frames = [frame for frame in frames if frame[0] in (0x50, 0x2A4)]
+    assert state.canValid
+    if active:
+      assert any(frame[0] == 0x50 for frame in steering_frames)
+      for address, data, bus in steering_frames:
+        assert safety.safety_tx_hook(libsafety_py.make_CANPacket(address, bus, data))
+      assert safety.safety_fwd_hook(2, 0x50) == -1
+    else:
+      assert not steering_frames
+      assert safety.safety_fwd_hook(2, 0x50) == 0
+      assert safety.safety_fwd_hook(2, 0x2A4) == 0
+
+
+@pytest.mark.parametrize('steered_during_signal', (True, False))
+def test_hda2_turn_withdrawal_holds_neutral_until_signal_ends(steered_during_signal):
+  # StarPilot withdrawing mid-turn must not hand the wheel to factory HDA II.
+  # Hold neutral, zero-torque ownership until the driver's signal ends, then yield.
+  cp = params(True)
+  cp.alternativeExperience = 32
+  ci = CarInterface(cp)
+  stream = MixedReceiveStream(ci)
+  safety = libsafety_py.libsafety
+  safety.set_alternative_experience(32)
+  assert safety.set_safety_hooks(cp.safetyConfigs[0].safetyModel.raw, 0x2010) == 0
+  safety.init_tests()
+
+  saw_held = saw_factory = False
+  yield_tick = None
+  for tick in range(180):
+    now = stream.now + tick * 10_000_000
+    frames = stream.frames(tick, lda=20 <= tick < 30, left_lamp=tick < 90)
+    safety.set_timer((now // 1000) & 0xFFFFFFFF)
+    for address, data, bus in frames:
+      assert safety.safety_rx_hook(libsafety_py.make_CANPacket(address, bus, data))
+    safety.set_aol_test_heartbeat(True)
+    safety.safety_tick()
+    with patch('time.clock_gettime_ns', return_value=now):
+      state = ci.update([(now, frames)])
+    if tick < 39:
+      continue
+    assert state.canValid
+    active = steered_during_signal and tick == 39
+    if active:
+      assert state.leftBlinker
+    safety.aol_set_host_request(int(active))
+    assert safety.aol_get_permission_mask() == int(active)
+    command = structs.CarControl(latActive=active)
+    command.actuators.torque = 0.005 if active else 0.0
+    _, frames = ci.apply(command.as_reader(), now)
+    for address, data, bus in frames:
+      assert safety.safety_tx_hook(libsafety_py.make_CANPacket(address, bus, data)), (tick, hex(address), data.hex())
+    steering = [frame for frame in frames if frame[0] == 0x50]
+    if active:
+      continue
+
+    if steered_during_signal and state.leftBlinker:
+      # Neutral hold: request bit off, torque at its zero offset, factory steering blocked.
+      assert len(steering) == 1, tick
+      data = steering[0][1]
+      assert not (data[6] >> 4) & 1, tick  # request bit (52) off
+      assert (((data[6] & 0xF) << 7) | (data[5] >> 1)) == 1024, tick  # zero-torque offset
+      assert safety.safety_fwd_hook(2, 0x50) == -1, tick
+      saw_held = True
+    else:
+      assert not steering, tick
+      if yield_tick is None:
+        yield_tick = tick
+      # Factory forwarding returns once the panda's 300 ms idle-ownership lease lapses.
+      if not steered_during_signal or tick - yield_tick > 30:
+        assert safety.safety_fwd_hook(2, 0x50) == 0, tick
+        assert safety.safety_fwd_hook(2, 0x2A4) == 0, tick
+        saw_factory = True
+
+  assert saw_held == steered_during_signal
+  assert saw_factory
+  if steered_during_signal:
+    assert not state.leftBlinker and yield_tick > 90
