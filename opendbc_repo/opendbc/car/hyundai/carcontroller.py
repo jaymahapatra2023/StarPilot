@@ -17,6 +17,7 @@ from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.lateral import get_max_angle_vm, get_max_angle_delta_vm
 import numpy as np
 from opendbc.car import ACCEL_MAX_TAKEOFF
+from opendbc.car.carlog import carlog
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, rate_limit, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance
@@ -121,6 +122,8 @@ class CarController(CarControllerBase):
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.legacy_fca11 = hyundaican.uses_legacy_fca11(CP)
     self.angle_limit_counter = 0
+    self.hda2_signal_hold = False
+    self.hda2_lateral_owner = None
     self.angle_vm = VehicleModel(CP) if CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING else None
     self.apply_angle_last = 0.0
     self.angle_gain_last = 0.0
@@ -335,7 +338,17 @@ class CarController(CarControllerBase):
     can_sends = []
     # Keep factory HDA II steering available when the marked stock profile is idle.
     # Neutral torque and lane-suppression frames otherwise retain ownership while AOL is inactive.
-    stock_hda2_lateral_yield = qualified_blended_stock_aol(self.CP, marked_only=True) and not CC.latActive
+    # Once StarPilot steers during a turn signal, a withdrawal (e.g. turn recovery deferral) holds
+    # neutral ownership until the signal ends so factory HDA II cannot resume mid-turn.
+    stock_hda2_lateral_yield = False
+    if qualified_blended_stock_aol(self.CP, marked_only=True):
+      signaling = CS.out.leftBlinker or CS.out.rightBlinker
+      self.hda2_signal_hold = bool(signaling and (CC.latActive or self.hda2_signal_hold))
+      stock_hda2_lateral_yield = not CC.latActive and not self.hda2_signal_hold
+      owner = 'starpilot' if CC.latActive else 'factory' if stock_hda2_lateral_yield else 'neutral'
+      if owner != self.hda2_lateral_owner:
+        carlog.info(f'hda2_lateral_owner {self.hda2_lateral_owner}->{owner} signaling={signaling}')
+        self.hda2_lateral_owner = owner
 
     # HUD messages
     hud_enabled = CC.enabled or (self.CP.carFingerprint == CAR.KIA_STINGER_2022 and CC.latActive)
