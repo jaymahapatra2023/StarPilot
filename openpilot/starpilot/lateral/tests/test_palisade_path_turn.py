@@ -170,3 +170,84 @@ def test_lane_change_state_as_log_enum():
   assert run(PalisadePathTurn(), car(right=True), m, desired=0.0) > 0.05
   m.meta.laneChangeState = Enum(1)
   assert run(PalisadePathTurn(), car(right=True), m, desired=0.01) == 0.01
+
+
+# --- don't fight the driver ---------------------------------------------------------------------
+# steeringTorque is positive-left: a right turn (direction +1) is pushed into with negative torque.
+
+def test_driver_turning_further_than_request_is_matched_not_resisted():
+  # Drive 00000012: StarPilot asked for 0.051 while the driver had the car at 0.091, so it pushed back.
+  out = run(PalisadePathTurn(), car(right=True, v=4.0, torque=-200.0), model(0.05), desired=0.03, measured=0.091)
+  assert abs(out - 0.091) < 1e-9
+
+
+def test_driver_torque_below_flag_threshold_still_counts():
+  # The driver's ~200 units in that drive may not set steeringPressed; the yield uses the raw column torque.
+  out = run(PalisadePathTurn(), car(right=True, v=4.0, pressed=False, torque=-150.0), model(0.05), desired=0.03, measured=0.09)
+  assert abs(out - 0.09) < 1e-9
+
+
+def test_yield_never_lowers_a_higher_path_request():
+  out = run(PalisadePathTurn(), car(right=True, v=4.0, torque=-200.0), model(0.12), desired=0.0, measured=0.04)
+  assert abs(out - 0.12 * PATH_SCALE) < 0.006
+
+
+def test_yield_applies_above_path_speed_but_below_20_mph():
+  v = 17.0 * CV.MPH_TO_MS
+  out = run(PalisadePathTurn(), car(right=True, v=v, torque=-200.0), model(0.05), desired=0.03, measured=0.06)
+  assert abs(out - 0.06) < 1e-9
+  v = 21.0 * CV.MPH_TO_MS
+  assert run(PalisadePathTurn(), car(right=True, v=v, torque=-200.0), model(0.05), desired=0.03, measured=0.06) == 0.03
+
+
+def test_after_driver_lets_go_request_eases_back_instead_of_snapping():
+  turn = PalisadePathTurn()
+  run(turn, car(right=True, v=4.0, torque=-200.0), model(0.05), desired=0.03, measured=0.09)
+  one = turn.update(car(right=True, v=4.0), model(0.05), lat_active=True, desired=0.03, measured=0.09)
+  assert 0.088 < one < 0.09                     # barely moved after one frame
+  later = run(turn, car(right=True, v=4.0), model(0.05), desired=0.03, measured=0.09, frames=400)
+  assert abs(later - 0.05 * PATH_SCALE) < 0.006  # back to the path after a few seconds
+
+
+def test_hands_resting_with_small_torque_do_not_trigger():
+  out = run(PalisadePathTurn(), car(right=True, v=4.0, torque=-40.0), model(0.05), desired=0.03, measured=0.09)
+  assert abs(out - 0.05 * PATH_SCALE) < 0.006
+
+
+def test_no_yield_without_signal_or_during_lane_change():
+  assert run(PalisadePathTurn(), car(v=4.0, torque=-200.0), model(0.05), desired=0.03, measured=0.09) == 0.03
+  m = model(0.05, lane_change=1)
+  assert run(PalisadePathTurn(), car(right=True, v=4.0, torque=-200.0), m, desired=0.03, measured=0.09) == 0.03
+
+
+def test_yield_only_follows_turns_into_the_signal():
+  # Car curving left while the right signal is on: never hold that.
+  out = run(PalisadePathTurn(), car(right=True, v=4.0, torque=-200.0), model(0.05), desired=0.03, measured=-0.05)
+  assert abs(out - 0.05 * PATH_SCALE) < 0.006
+
+
+def test_left_turn_yield():
+  out = run(PalisadePathTurn(), car(left=True, v=4.0, torque=200.0), model(-0.05), desired=-0.03, measured=-0.1)
+  assert abs(out - (-0.1)) < 1e-9
+
+
+def test_driver_mode_is_logged():
+  events = []
+  turn = PalisadePathTurn(lambda name, **kw: events.append(kw['mode']))
+  run(turn, car(right=True, v=4.0, torque=-200.0), model(0.05), desired=0.03, measured=0.09)
+  assert 'driver' in events
+
+
+def test_no_hold_never_replaces_a_request_away_from_signal():
+  # Regression: an empty driver hold (0.0) must not override a negative (away) model request with straight.
+  turn = PalisadePathTurn()
+  assert run(turn, car(right=True, v=4.0), model(-0.05), desired=-0.03, measured=0.0) == -0.03
+
+
+def test_correction_while_approaching_fast_does_not_cancel_the_turn():
+  # Drive 00000012 @212.7 s: a nudge against the turn at ~23 mph latched 'released' for the whole turn.
+  turn = PalisadePathTurn()
+  run(turn, car(right=True, v=23.0 * CV.MPH_TO_MS, pressed=True, torque=200.0), model(0.05), desired=0.0, frames=5)
+  assert not turn.driver_released
+  out = run(turn, car(right=True, v=4.0, torque=-200.0), model(0.05), desired=0.03, measured=0.09)
+  assert abs(out - 0.09) < 1e-9

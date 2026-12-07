@@ -25,6 +25,10 @@ HOLD_MIN = 0.003                      # a stopped wheel counts as pre-turned abo
 CAP = 0.15
 RAMP_S = 0.4
 DRIVER_AGAINST_TORQUE = 0.0           # any pressed driver torque against the turn releases it
+DRIVER_INTO_TORQUE = 80.0             # raw column torque into the turn that counts as the driver adding steering
+YIELD_MAX_SPEED = 20.0 * CV.MPH_TO_MS # match the driver's added steering instead of resisting it below this speed
+YIELD_DECAY_S = 1.0                   # after the driver lets go, ease back to the path over about a second
+YIELD_CAP = 0.2
 
 
 def path_reach(model_v2):
@@ -54,6 +58,7 @@ class PalisadePathTurn:
     self.mode = 'off'
     self.path = None
     self.last_path_into = 0.0
+    self.driver_hold = 0.0
 
   def _set_mode(self, mode, cs, model_into):
     if mode != self.mode:
@@ -69,6 +74,7 @@ class PalisadePathTurn:
       self.weight = 0.0
       self.driver_released = False
       self.last_path_into = 0.0
+      self.driver_hold = 0.0
     self.path = None
     if direction == 0 or not lat_active or not math.isfinite(desired):
       self.weight = 0.0
@@ -76,13 +82,16 @@ class PalisadePathTurn:
       return desired
 
     model_into = desired * direction
-    if cs.steeringPressed and cs.steeringTorque * direction > DRIVER_AGAINST_TORQUE:
-      # steeringTorque is positive-left; pushing left on a right signal (or right on a left) is against the turn
+    if (cs.steeringPressed and cs.steeringTorque * direction > DRIVER_AGAINST_TORQUE and
+        math.isfinite(cs.vEgo) and cs.vEgo < YIELD_MAX_SPEED):
+      # steeringTorque is positive-left; pushing left on a right signal (or right on a left) is against the turn.
+      # Only at turn speed: a correction while still approaching faster is not a rejection of the turn.
       self.driver_released = True
     state = getattr(model_v2.meta, 'laneChangeState', 0)
     lane_change = int(getattr(state, 'raw', state)) != 0   # log enums expose their number as .raw
     if self.driver_released or lane_change or not math.isfinite(cs.vEgo):
       self.weight = 0.0
+      self.driver_hold = 0.0
       self._set_mode('released' if self.driver_released else 'off', cs, model_into)
       return desired
 
@@ -103,14 +112,29 @@ class PalisadePathTurn:
     target = speed_weight if usable else 0.0
     step = DT_CTRL / RAMP_S
     self.weight = min(self.weight + step, target) if self.weight < target else max(self.weight - step, target)
-    if self.weight <= 0.0:
-      self._set_mode('off', cs, model_into)
-      return desired
+    following = self.weight > 0.0
+    out_into = model_into
+    if following:
+      if usable:
+        self.last_path_into = min(path * PATH_SCALE, CAP)
+      # While fading out, keep steering toward the last usable path so the request ramps instead of dropping.
+      out_into = model_into + self.weight * max(self.last_path_into - model_into, 0.0)
 
-    if usable:
-      self.last_path_into = min(path * PATH_SCALE, CAP)
-    # While fading out, keep steering toward the last usable path so the request ramps instead of dropping.
-    path_into = self.last_path_into
-    out_into = model_into + self.weight * max(path_into - model_into, 0.0)
-    self._set_mode('follow', cs, model_into)
-    return out_into * direction
+    # Don't fight the driver: when they turn the wheel further into the signalled turn than requested, match the
+    # car's actual curvature so the controller stops pushing back. This only raises the request up to what the car
+    # is already doing. steeringTorque is positive-left, so torque into the turn is -steeringTorque * direction.
+    measured_into = measured * direction if math.isfinite(measured) else 0.0
+    if (-cs.steeringTorque * direction > DRIVER_INTO_TORQUE and measured_into > 0.0 and cs.vEgo < YIELD_MAX_SPEED):
+      self.driver_hold = min(measured_into, YIELD_CAP)
+    else:
+      self.driver_hold = max(self.driver_hold * (1.0 - DT_CTRL / YIELD_DECAY_S), 0.0)
+      if self.driver_hold < 1e-4:
+        self.driver_hold = 0.0
+    if self.driver_hold > 0.0 and self.driver_hold > out_into:
+      self._set_mode('driver', cs, model_into)
+      return self.driver_hold * direction
+    if following:
+      self._set_mode('follow', cs, model_into)
+      return out_into * direction
+    self._set_mode('off', cs, model_into)
+    return desired
