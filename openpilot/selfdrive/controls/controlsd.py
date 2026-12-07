@@ -41,6 +41,7 @@ from openpilot.starpilot.lateral.model_turn_assist import (
 )
 from openpilot.starpilot.lateral.turn_unlock import TurnUnlock
 from openpilot.starpilot.lateral import palisade_turn_recovery
+from openpilot.starpilot.lateral.palisade_path_turn import PalisadePathTurn
 from openpilot.starpilot.lateral.turn_initiation_preferences import TurnInitiationPreference
 from openpilot.starpilot.aol.runtime import (
   current_axis,
@@ -171,6 +172,8 @@ class Controls:
     self.palisade_recovery_handoff = (
       palisade_turn_recovery.RecoverySteeringHandoff() if palisade_recovery_supported and palisade_recovery_handoff else None
     )
+    self.palisade_path_turn = (PalisadePathTurn(cloudlog.event) if os.getenv('PALISADE_PATH_TURN') == '1' and
+                               palisade_turn_recovery.supported(self.CP) else None)
     self.turn_initiation_preferences = TurnInitiationPreference(self.params)
     self.subaru_twitch_guard_armed = False
     self.aol_enabled_setting = True
@@ -749,6 +752,9 @@ class Controls:
       self.last_lane_centering_result = result
       if result.candidate_curvature is not None:
         new_desired_curvature = result.candidate_curvature
+    if (path_turn := getattr(self, 'palisade_path_turn', None)) is not None:
+      new_desired_curvature = path_turn.update(CS, model_v2, lat_active=CC.latActive and self.sm.all_checks(['modelV2']),
+                                               desired=new_desired_curvature, measured=self.curvature)
     previous_curvature = self.desired_curvature
     turn_now_ns, turn_boot_ns, turn_skew_ns = paired_clocks_ns()
     intersection_turn = self.lane_change_smoother.turn_evidence.observe(
